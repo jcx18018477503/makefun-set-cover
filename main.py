@@ -2,7 +2,7 @@ import os
 import sys
 
 sys.setrecursionlimit(10000)
-D = 4096
+D = 65536
 
 
 def waterfill_w(U, sets, es_idx, rate):
@@ -123,17 +123,46 @@ def polish(U, sets, es_idx, conflict, w, max_transfers=16):
     return best
 
 
-def make_tabs(iw, U):
+def make_tabs(iw, U, bits):
     tabs = []
     for c in range(4):
         tab = [0]
-        base = c * 10
-        for i in range(10):
+        base = c * bits
+        for i in range(bits):
             e = base + i
             v = iw[e] if e < U else 0
             tab += [x + v for x in tab]
         tabs.append(tab)
     return tabs
+
+
+def _greedy_ub(full, sets, pen, rng):
+    # Dual-guided greedy: score = newly covered - 2*slack/D, then drop
+    # redundant sets. rng=None is the deterministic run.
+    u = full
+    chosen = []
+    while u:
+        bi = -1
+        bv = -1e18
+        for i, s in enumerate(sets):
+            g = (s & u).bit_count()
+            if g:
+                v = g - pen[i]
+                if rng is not None:
+                    v *= 1.0 + rng.random() * 0.25
+                if v > bv:
+                    bv = v
+                    bi = i
+        chosen.append(bi)
+        u &= ~sets[bi]
+    for ci in list(chosen):
+        uu = 0
+        for cj in chosen:
+            if cj != ci:
+                uu |= sets[cj]
+        if uu == full:
+            chosen.remove(ci)
+    return len(chosen)
 
 
 def solve_one(U, sets_in):
@@ -148,6 +177,59 @@ def solve_one(U, sets_in):
         union |= s
     if union != full:
         return -1
+    if U > 12:
+        # Connected components of element/set incidence: optima add.
+        es_tmp = [[] for _ in range(U)]
+        for si, s in enumerate(sets):
+            m = s
+            while m:
+                b = m & -m
+                es_tmp[b.bit_length() - 1].append(si)
+                m ^= b
+        seen_e = [False] * U
+        seen_s = [False] * len(sets)
+        comps = []
+        for e0 in range(U):
+            if seen_e[e0]:
+                continue
+            stack = [e0]
+            seen_e[e0] = True
+            elems = []
+            sidx = []
+            while stack:
+                e = stack.pop()
+                elems.append(e)
+                for si in es_tmp[e]:
+                    if not seen_s[si]:
+                        seen_s[si] = True
+                        sidx.append(si)
+                        m = sets[si]
+                        while m:
+                            b = m & -m
+                            f = b.bit_length() - 1
+                            m ^= b
+                            if not seen_e[f]:
+                                seen_e[f] = True
+                                stack.append(f)
+            comps.append((elems, sidx))
+        if len(comps) > 1:
+            total = 0
+            for elems, sidx in comps:
+                remap = {e: i for i, e in enumerate(elems)}
+                sub = []
+                for si in sidx:
+                    ns = 0
+                    m = sets[si]
+                    while m:
+                        b = m & -m
+                        ns |= 1 << remap[b.bit_length() - 1]
+                        m ^= b
+                    sub.append(ns)
+                r = solve_one(len(elems), sub)
+                if r < 0:
+                    return -1
+                total += r
+            return total
     # renumber elements by degree ascending: branching element = lowest bit
     deg = [0] * U
     for s in sets:
@@ -171,7 +253,8 @@ def solve_one(U, sets_in):
         nsets.append(ns)
     sets = nsets
     sizes = [s.bit_count() for s in sets]
-    if max(sizes) - min(sizes) >= 4:
+    if max(sizes) - min(sizes) >= 2:
+        # set dominance: drop any set that is a subset of a kept larger set
         kept = []
         for i in sorted(range(len(sets)), key=lambda i: -sizes[i]):
             s = sets[i]
@@ -198,24 +281,28 @@ def solve_one(U, sets_in):
         for si in es_idx[e]:
             c |= sets[si]
         conflict[e] = c
-    # greedy upper bound
-    u = full
-    ub = 0
-    while u:
-        keys = [(s & u).bit_count() for s in sets]
-        u &= ~sets[keys.index(max(keys))]
-        ub += 1
     rate = [1.0 / len(es_idx[e]) for e in range(U)]
     w = waterfill_w(U, sets, es_idx, rate)
-    if -(-int(sum(w) * D) // D) >= ub:
-        return ub
     iw = polish(U, sets, es_idx, conflict, w, 12)
-    t0, t1, t2, t3 = make_tabs(iw, U)
-    Wfull = t0[full & 1023] + t1[(full >> 10) & 1023] + t2[(full >> 20) & 1023] + t3[full >> 30]
+    pen = []
+    for s in sets:
+        tot = 0
+        m = s
+        while m:
+            b = m & -m
+            tot += iw[b.bit_length() - 1]
+            m ^= b
+        pen.append(2.0 * (D - tot) / D)
+    ub = _greedy_ub(full, sets, pen, None)
+    bits = 10 if U <= 40 else (U + 3) // 4
+    t0, t1, t2, t3 = make_tabs(iw, U, bits)
+    tmask = (1 << bits) - 1
+    sh1, sh2, sh3 = bits, 2 * bits, 3 * bits
+    Wfull = t0[full & tmask] + t1[(full >> sh1) & tmask] + t2[(full >> sh2) & tmask] + t3[full >> sh3]
     lb = -(-Wfull // D)
     if ub == lb:
         return ub
-    slack = [D - (t0[s & 1023] + t1[(s >> 10) & 1023] + t2[(s >> 20) & 1023] + t3[s >> 30])
+    slack = [D - (t0[s & tmask] + t1[(s >> sh1) & tmask] + t2[(s >> sh2) & tmask] + t3[s >> sh3])
              for s in sets]
     cand = []
     for e in range(U):
@@ -224,12 +311,12 @@ def solve_one(U, sets_in):
         cand.append(lst)
     maxsz = max(s.bit_count() for s in sets)
     by_slack = sorted(range(M), key=lambda si: slack[si])
-
     # Decision search: can u be covered by k sets whose total dual waste
     # (sum of D - W(set & uncovered-at-choice)) is at most budget?
     # Exclusion branching on the lowest uncovered element.
     def dfs(u, k, budget, avail, cand=cand, cover_mask=cover_mask,
             conflict=conflict, t0=t0, t1=t1, t2=t2, t3=t3,
+            tmask=tmask, sh1=sh1, sh2=sh2, sh3=sh3,
             maxsz=maxsz, slack=slack):
         if k == 1:
             a = avail
@@ -254,8 +341,8 @@ def solve_one(U, sets_in):
                 if not avail & bit:
                     continue
                 su = s & u
-                waste = D - (t0[su & 1023] + t1[(su >> 10) & 1023]
-                             + t2[(su >> 20) & 1023] + t3[su >> 30])
+                waste = D - (t0[su & tmask] + t1[(su >> sh1) & tmask]
+                             + t2[(su >> sh2) & tmask] + t3[su >> sh3])
                 if waste > budget:
                     continue
                 a = avail
@@ -273,8 +360,11 @@ def solve_one(U, sets_in):
                         return True
                     a ^= b
             return False
-        if u.bit_count() > k * maxsz:
+        n = u.bit_count()
+        if n > k * maxsz:
             return False
+        # each chosen set must newly cover at least `need` elements
+        need = n - (k - 1) * maxsz
         # packing bound: elements pairwise sharing no set need distinct sets
         c = 0
         m = u
@@ -291,8 +381,10 @@ def solve_one(U, sets_in):
                 continue
             avail ^= bit
             su = s & u
-            waste = D - (t0[su & 1023] + t1[(su >> 10) & 1023]
-                         + t2[(su >> 20) & 1023] + t3[su >> 30])
+            if need > 1 and su.bit_count() < need:
+                continue
+            waste = D - (t0[su & tmask] + t1[(su >> sh1) & tmask]
+                         + t2[(su >> sh2) & tmask] + t3[su >> sh3])
             if waste > budget:
                 continue
             nu = u ^ su
